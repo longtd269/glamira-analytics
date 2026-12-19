@@ -1,0 +1,22 @@
+[project]
+name = "glamira-analytics"
+version = "0.1.0"
+description = "Glamira Project: investigate data, load to MongoDB, enrich with IP location and product info"
+readme = "README.md"
+authors = [
+    { name = "longtd", email = "longsky269@gmail.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "pandas>=3.1.2",
+    "pymongo>=4.20.3",
+]
+
+[build-system]
+requires = ["uv_build>=0.14.0,<0.15.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "ipykernel>=7.4.0",
+]
