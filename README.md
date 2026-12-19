@@ -41,7 +41,7 @@ data/                    sample và dữ liệu local (không commit)
 - Sample 100K document phủ 64 ngày (01/04 → 04/06/2020), 27 loại event.
 - 11 field luôn có giá trị (`_id`, `time_stamp`, `ip`, `device_id`, `collection`, …).
 - Các field còn lại xuất hiện theo loại event (0% hoặc 100% NULL): thiết kế schema-on-read, không phải lỗi dữ liệu.
-- Các event `product_detail_recommendation_*` dùng `viewing_product_id` thay cho `product_id`: cần lưu ý khi trích product ở Step 2.2.
+- Các event `product_detail_recommendation_*` dùng `viewing_product_id` thay cho `product_id`: cần lưu ý khi trích product.
 
 ## Bảo mật dữ liệu
 
