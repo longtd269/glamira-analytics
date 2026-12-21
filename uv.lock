@@ -179,6 +179,7 @@ name = "glamira-analytics"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
+    { name = "ip2location" },
     { name = "pandas" },
     { name = "pymongo" },
     { name = "tabulate" },
@@ -191,6 +192,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "ip2location", specifier = ">=8.12.0" },
     { name = "pandas", specifier = ">=3.1.2" },
     { name = "pymongo", specifier = ">=4.20.3" },
     { name = "tabulate", specifier = ">=0.10.0" },
@@ -198,6 +200,15 @@ requires-dist = [
 
 [package.metadata.requires-dev]
 dev = [{ name = "ipykernel", specifier = ">=7.4.0" }]
+
+[[package]]
+name = "ip2location"
+version = "8.12.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/28/0f/70d6fefad8a98b2794e2470173748e972fc6638c3b5295ac9f7aa6e44f42/ip2location-8.12.0.tar.gz", hash = "sha256:3e114cde7bab7432832b88cbe76a6cee835b3487421978785c96b87895e650b8", size = 15717, upload-time = "2026-12-15T07:23:58.977Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/4b/b6/861fbf26a6c3a033684d3d2cb9b9c85056b64fb91701bdd531f9d1c151b3/ip2location-8.12.0-py3-none-any.whl", hash = "sha256:37cd0458ab2928dd0c39d17175d1e6bc4206d7ee9311f529d638f3cdd5e332ec", size = 14984, upload-time = "2026-12-15T07:23:57.911Z" },
+]
 
 [[package]]
 name = "ipykernel"
