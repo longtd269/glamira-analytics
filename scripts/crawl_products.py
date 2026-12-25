@@ -10,6 +10,12 @@ Chạy lại được (resume): product_id đã có trong `products` sẽ đư�
 
 Ví dụ:
    uv run --env-file .env python scripts/crawl_products.py --db countly --limit 100 --max-urls 1 --max-blocked 10
+
+   Ví dụ chạy 4 worker song song:
+  uv run --env-file .env python scripts/crawl_products.py --db countly --num-workers 4 --worker-id 0
+  uv run --env-file .env python scripts/crawl_products.py --db countly --num-workers 4 --worker-id 1
+  uv run --env-file .env python scripts/crawl_products.py --db countly --num-workers 4 --worker-id 2
+  uv run --env-file .env python scripts/crawl_products.py --db countly --num-workers 4 --worker-id 3
 """
 
 import argparse
@@ -17,6 +23,7 @@ import csv
 import logging
 import os
 import random
+import re
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -33,7 +40,7 @@ from glamira_analytics.parsing import parse_product
 load_dotenv()
 BLOCKED_STATUSES = {403, 429}
 CATALOG_URL = "https://www.glamira.com/catalog/product/view/id/{product_id}"
-ERROR_FIELDS = ["product_id", "url", "status", "error", "at"]
+ERROR_FIELDS = ["worker_id", "product_id", "url", "status", "error", "at"]
 
 PROXY_URL = os.environ.get("PROXY_URL")
 BLOCKED_TRACKERS = (
@@ -70,23 +77,65 @@ HEAVY_MAGENTO_ASSETS = (
     "three.min.js",  # Bộ dựng hình nhẫn 3D rất nặng của Glamira
 )
 
+# Chỉ khớp với www.glamira.com, glamira.de, www.glamira.co.uk... (loại bỏ dev3, test, staging...)
+DEV_PREFIXES = ("dev", "test", "stage", "staging", "beta", "old", "demo", "local", "uat")
+
+
 log = logging.getLogger("crawl")
 
-def setup_logging(log_file: Path) -> None:
+def classify_urls(urls: list[dict]) -> tuple[list[dict], str | None]:
+    """Chỉ chấp nhận domain chính thức: glamira.<tld> hoặc www.glamira.<tld>."""
+    if not urls:
+        return [], "empty_urls"
+
+    valid = []
+    has_glamira = False
+
+    for u in urls:
+        raw_url = u.get("url") or ""
+        if not raw_url:
+            continue
+        s = raw_url.strip().lower()
+        if not s.startswith(("http://", "https://")):
+            s = "https://" + s
+        host = urlparse(s).netloc.split(":")[0]
+        parts = host.split(".")
+
+        # Kiểm tra xem có phải hệ thống glamira không
+        if "glamira" in parts:
+            has_glamira = True
+            idx = parts.index("glamira")
+            # Chỉ hợp lệ khi 'glamira' đứng đầu (glamira.de) hoặc ngay sau 'www' (www.glamira.com)
+            if idx == 0 or (idx == 1 and parts[0] == "www"):
+                valid.append(u)
+
+    if valid:
+        return valid, None
+    if has_glamira:
+        return [], "no_valid_production_url"
+    return [], "non_glamira_domain"
+
+def setup_logging(log_file: Path, worker_id: int) -> None:
     log_file.parent.mkdir(parents=True, exist_ok=True)
     logging.basicConfig(
         level=logging.INFO,
-        format="%(asctime)s %(levelname)s %(message)s",
+        format=f"%(asctime)s [W{worker_id}] %(levelname)s %(message)s",
         handlers=[logging.StreamHandler(), logging.FileHandler(log_file, encoding="utf-8")],
     )
 
-def get_proxy_config() -> dict | None:
+def get_proxy_config(worker_id: int) -> dict | None:
+    """Tạo cấu hình Proxy với Sticky Session ID riêng biệt cho từng worker."""
     if not PROXY_URL:
         return None
     parsed = urlparse(PROXY_URL)
+    username = parsed.username or ""
+
+    clean_user = re.sub(r"__s\.[^_]+", "", username)
+    session_tag = f"w{worker_id}t{int(time.time()) % 10000}"
+    worker_username = f"{clean_user}__s.{session_tag}"
     return {
         "server": f"{parsed.scheme}://{parsed.hostname}:{parsed.port}",
-        "username": parsed.username,
+        "username": worker_username,
         "password": parsed.password,
     }
 
@@ -127,6 +176,7 @@ def ensure_domain_warmed(page: Page, url: str, state: CrawlState) -> None:
         return
     home_url = f"{parsed.scheme or 'https'}://{host}/"
     log.info("Khởi tạo cookie Akamai cho domain mới: %s", home_url)
+    state.is_warming = True
     try:
         page.goto(home_url, wait_until="domcontentloaded", timeout=30000)
         page.wait_for_timeout(4000)
@@ -157,18 +207,21 @@ def url_priority(u: dict) -> tuple[bool, int]:
     return (not is_com, -u.get("seen", 0))
 
 def primary_host(doc: dict) -> str:
-    """Lấy domain của URL được ưu tiên cao nhất (glamira.com trước, rồi tới seen cao nhất)."""
-    urls = doc.get("urls") or []
-    if not urls:
+    """Lấy domain của URL ưu tiên nhất từ danh sách URL đã lọc chuẩn."""
+    valid_urls, _ = classify_urls(doc.get("urls") or [])
+    if not valid_urls:
         return ""
-    top_url = min(urls, key=url_priority).get("url", "")
-    return urlparse(top_url).netloc
+    top_url = min(valid_urls, key=url_priority).get("url", "")
+    if not top_url.startswith(("http://", "https://")):
+        top_url = "https://" + top_url
+    return urlparse(top_url).netloc.lower()
 
 class ErrorLog:
     """Ghi lỗi song song vào Mongo (crawl_errors) và CSV."""
 
-    def __init__(self, db, csv_path: Path):
+    def __init__(self, db, csv_path: Path, worker_id: int):
         self.coll = db.crawl_errors
+        self.worker_id = worker_id
         csv_path.parent.mkdir(parents=True, exist_ok=True)
         new_file = not csv_path.exists()
         self._fh = open(csv_path, "a", newline="", encoding="utf-8")
@@ -177,7 +230,7 @@ class ErrorLog:
             self._writer.writeheader()
 
     def __call__(self, product_id, url, status, error):
-        row = {"product_id": product_id, "url": url, "status": status, "error": error,
+        row = {"worker_id": self.worker_id, "product_id": product_id, "url": url, "status": status, "error": error,
                "at": datetime.now(timezone.utc)}
         self.coll.insert_one(dict(row))
         self._writer.writerow({**row, "at": row["at"].isoformat()})
@@ -190,6 +243,12 @@ def crawl_one(page: Page, doc, max_urls, state: CrawlState, log_error) -> tuple[
     """Thử lần lượt các URL của 1 product_id. Trả về (info | None, bị_chặn)."""
     product_id = doc["product_id"]
     blocked = False
+
+    valid_items, skip_reason = classify_urls(doc.get("urls", []))
+    if not valid_items:
+        log_error(product_id, "", None, skip_reason)
+        return None, False
+
     candidates = [u["url"] for u in sorted(doc["urls"], key=url_priority)[:max_urls]]
     # Dự phòng: route mặc định của Magento theo id, dùng khi URL slug đã chết (404)
     candidates.append(CATALOG_URL.format(product_id=product_id))
@@ -209,6 +268,7 @@ def crawl_one(page: Page, doc, max_urls, state: CrawlState, log_error) -> tuple[
         info = parse_product(html)
         if not info["product_name"]:
             log_error(product_id, url, status, "no_product_name")
+            state.warmed_hosts.discard(urlparse(url).netloc)
             continue
 
         page_pid, _, page_store = (info.pop("page_product_id") or "").partition("_")
@@ -230,98 +290,149 @@ def main() -> None:
     ap.add_argument("--pause-every", type=int, default=500, help="nghỉ 30s sau mỗi N product_id")
     ap.add_argument("--max-blocked", type=int, default=20, help="dừng khi N product_id liên tiếp bị 403/429")
     ap.add_argument("--headless", action="store_true", help="chạy trình duyệt ẩn (dùng trên server Linux)")
-    ap.add_argument("--log-file", type=Path, default=Path("logs/crawl.log"))
-    ap.add_argument("--errors-csv", type=Path, default=Path("logs/crawl_errors.csv"))
+    # ap.add_argument("--log-file", type=Path, default=Path("logs/crawl.log"))
+    # ap.add_argument("--errors-csv", type=Path, default=Path("logs/crawl_errors.csv"))
+    ap.add_argument(
+        "--num-workers", type=int, default=1, help="Tổng số worker chạy song song"
+    )
+    ap.add_argument(
+        "--worker-id",
+        type=int,
+        default=0,
+        help="ID của worker hiện tại (từ 0 đến num-workers - 1)",
+    )
     args = ap.parse_args()
 
-    setup_logging(args.log_file)
+    if not (0 <= args.worker_id < args.num_workers):
+        raise ValueError(
+            f"worker-id ({args.worker_id}) phải nằm trong khoảng [0, {args.num_workers - 1}]"
+        )
+
+    log_file = Path(f"logs/crawl_w{args.worker_id}.log")
+    errors_csv = Path(f"logs/crawl_errors_w{args.worker_id}.csv")
+
+    setup_logging(log_file, args.worker_id)
+
     db = MongoClient(args.uri)[args.db]
     db.products.create_index("product_id", unique=True)
 
     done = set(db.products.distinct("product_id"))
-    not_found = set(db.crawl_errors.distinct("product_id", {"error": "http_404"}))
-    skip_ids = list(done | not_found)
+    bad_errors = set(
+        db.crawl_errors.distinct(
+            "product_id", {"error": {"$in": ["http_404", "no_valid_production_url" , "non_glamira_domain"]}}
+        )
+    )
+    skip_ids = list(done | bad_errors)
     query = {"product_id": {"$nin": skip_ids}} if done else {}
     cursor = db.product_urls.find(query, {"product_id": 1, "urls": 1, "total_seen": 1}) \
                             .sort("total_seen", -1)
+    
+    # Sắp xếp cố định toàn bộ danh sách để các worker chia phần không bao giờ bị trùng nhau
+    all_docs = sorted(
+        list(cursor),
+        key=lambda d: (
+            primary_host(d),
+            -d.get("total_seen", 0),
+            str(d.get("product_id")),
+        ),
+    )
+
     if args.limit:
-        cursor = cursor.limit(args.limit)
+        all_docs = all_docs[: args.limit]
 
-     # Nạp vào list và gom nhóm theo domain chính để giảm số lần mở trang chủ lấy cookie
-    docs = sorted(
-        list(cursor), key=lambda d: (primary_host(d), -d.get("total_seen", 0))
-    )
+     # Chia phần việc riêng cho worker hiện tại
+    docs = [
+        doc
+        for idx, doc in enumerate(all_docs)
+        if idx % args.num_workers == args.worker_id
+    ]
 
-    proxy_cfg = get_proxy_config()
+    proxy_cfg = get_proxy_config(args.worker_id)
     log.info(
-        "start: db=%s already_done=%d to_crawl=%d max_urls=%d proxy=%s",
+        "start: worker=%d/%d db=%s skipped=%d assigned=%d/%d proxy=%s",
+        args.worker_id,
+        args.num_workers,
         args.db,
-        len(done),
+        len(skip_ids),
         len(docs),
-        args.max_urls,
-        "enabled" if proxy_cfg else "direct",
-    )
+        len(all_docs),
+        proxy_cfg["username"] if proxy_cfg else "direct",
+        )
 
-    log_error = ErrorLog(db, args.errors_csv)
+    if not docs:
+        log.info("Không còn sản phẩm nào được phân công cho worker này.")
+        return
+
+    # Trì hoãn khởi động lệch nhau vài giây giữa các worker để tránh dồn request cùng 1 tích tắc
+    if args.worker_id > 0:
+        stagger = args.worker_id * random.uniform(2.0, 4.0)
+        log.info("Chờ %.1fs để lệch pha khởi động...", stagger)
+        time.sleep(stagger)
+
+
+    log_error = ErrorLog(db, errors_csv, args.worker_id)
     stats = {"processed": 0, "saved": 0, "failed": 0}
     consecutive_blocked = 0
     state = CrawlState()
     t0 = time.time()
 
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=args.headless, proxy=proxy_cfg)
-        context = browser.new_context()
-        page = context.new_page()
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=args.headless, proxy=proxy_cfg)
+            context = browser.new_context()
+            page = context.new_page()
+            page.route("**/*", state.route_handler)
 
-        # Chỉ tải HTML và JS để Akamai chạy cookie, chặn toàn bộ ảnh/css/font cho nhẹ proxy
-        page.route("**/*", state.route_handler)
+            try:
+                for doc in docs:
+                    info, blocked = crawl_one(
+                        page, doc, args.max_urls, state, log_error
+                    )
+                    stats["processed"] += 1
+    
+                    if info:
+                        db.products.update_one(
+                            {"product_id": info["product_id"]},
+                            {"$set": info},
+                            upsert=True,
+                        )
+                        stats["saved"] += 1
+                        consecutive_blocked = 0
+                        log.info(
+                            "OK  %s | %s | %s",
+                            doc["product_id"],
+                            info["product_name"],
+                            info["category"],
+                        )
+                    else:
+                        stats["failed"] += 1
+                        consecutive_blocked = (
+                            consecutive_blocked + 1 if blocked else 0
+                        )
+                        log.warning(
+                            "ERR %s (blocked=%s, streak=%d)",
+                            doc["product_id"],
+                            blocked,
+                            consecutive_blocked,
+                        )
+    
+                    if consecutive_blocked >= args.max_blocked:
+                        log.error(
+                            "STOP: %d product_id liên tiếp bị 403/429 -> dừng lại",
+                            consecutive_blocked,
+                        )
+                        break
+    
+                    if stats["processed"] % args.pause_every == 0:
+                        log.info("progress %s, pause 30s", stats)
+                        time.sleep(30)
+            except Exception:
+                log.exception("CRASH trong vòng lặp worker %d:", args.worker_id)            
+            finally:
+                browser.close()
+    finally:
+        log_error.close()
 
-        try:
-            for doc in docs:
-                info, blocked = crawl_one(
-                    page, doc, args.max_urls, state, log_error
-                )
-                stats["processed"] += 1
-
-                if info:
-                    db.products.update_one(
-                        {"product_id": info["product_id"]},
-                        {"$set": info},
-                        upsert=True,
-                    )
-                    stats["saved"] += 1
-                    consecutive_blocked = 0
-                    log.info(
-                        "OK  %s | %s | %s",
-                        doc["product_id"],
-                        info["product_name"],
-                        info["category"],
-                    )
-                else:
-                    stats["failed"] += 1
-                    consecutive_blocked = (
-                        consecutive_blocked + 1 if blocked else 0
-                    )
-                    log.warning(
-                        "ERR %s (blocked=%s, streak=%d)",
-                        doc["product_id"],
-                        blocked,
-                        consecutive_blocked,
-                    )
-
-                if consecutive_blocked >= args.max_blocked:
-                    log.error(
-                        "STOP: %d product_id liên tiếp bị 403/429 -> dừng lại",
-                        consecutive_blocked,
-                    )
-                    break
-
-                if stats["processed"] % args.pause_every == 0:
-                    log.info("progress %s, pause 30s", stats)
-                    time.sleep(30)
-        finally:
-            log_error.close()
-            browser.close()
 
     elapsed = time.time() - t0
     rate = stats["saved"] / stats["processed"] * 100 if stats["processed"] else 0
