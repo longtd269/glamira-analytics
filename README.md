@@ -10,7 +10,16 @@ Yêu cầu: [uv](https://docs.astral.sh/uv/)
 ```bash
 git clone https://github.com/longtd269/glamira-analytics.git
 cd glamira-analytics
+
+# Cài xvfb, tmux và các thư viện hệ thống cho trình duyệt Chromium
+sudo apt-get update && sudo apt-get install -y xvfb tmux
 uv sync
+uv run patchright install chromium
+uv run patchright install-deps chromium
+
+Tạo file .env ngay tại thư mục dự án trên VM
+PROXY_URL="xxxx"
+MONGO_URI="mongodb://localhost:27017"
 ```
 
 ## Chạy Phase 0
@@ -47,3 +56,40 @@ data/                    sample và dữ liệu local (không commit)
 
 Dữ liệu chứa email và IP thật của khách hàng. `data/` đã có trong `.gitignore`;
 notebook chỉ hiển thị số liệu tổng hợp, không in dòng dữ liệu thô.
+
+
+## Run crawl
+
+- Chạy local:
+```
+    for i in 0 1 2 3; do
+    uv run --env-file .env python scripts/crawl_products.py \
+        --db countly \
+        --num-workers 4 \
+        --worker-id $i \
+        --max-urls 2 \
+        --max-blocked 15 &
+    done
+```
+wait
+
+- Chạy trên VM
+Dùng `xvfb-run` sẽ tạo ra một màn hình ảo trong RAM giúp Chromium chạy y hệt như đang mở cửa sổ trên máy Mac
+Khởi chạy 4 worker trong tmux để treo máy 24/7
+```
+    tmux new -s glamira
+```
+Bên trong cửa sổ tmux, chạy lệnh khởi động 4 worker qua màn hình ảo xvfb-run (lưu ý không truyền --headless để trình duyệt chạy chế độ đầy đủ trên màn hình ảo)
+```
+    for i in 0 1 2 3; do
+        xvfb-run -a uv run --env-file .env python scripts/crawl_products.py \
+            --db glamira \
+            --num-workers 4 \
+            --worker-id $i \
+            --max-urls 2 \
+            --max-blocked 15 &
+    done
+    wait
+```
+Thoát khỏi tmux mà vẫn giữ script chạy ngầm: Nhấn tổ hợp Ctrl + B, thả tay ra rồi nhấn phím D.
+Quay lại xem tiến độ bất cứ lúc nào: Gõ `tmux attach -t glamira`.
