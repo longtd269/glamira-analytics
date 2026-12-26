@@ -124,18 +124,18 @@ def setup_logging(log_file: Path, worker_id: int) -> None:
     )
 
 def get_proxy_config(worker_id: int) -> dict | None:
-    """Tạo cấu hình Proxy với Sticky Session ID riêng biệt cho từng worker."""
+    """Tạo cấu hình Proxy hỗ trợ thay thế placeholder {session} cho mọi nhà cung cấp."""
     if not PROXY_URL:
         return None
-    parsed = urlparse(PROXY_URL)
-    username = parsed.username or ""
+    session_tag = f"w{worker_id}t{int(time.time()) % 100000:05d}"
 
-    clean_user = re.sub(r"__s\.[^_]+", "", username)
-    session_tag = f"w{worker_id}t{int(time.time()) % 10000}"
-    worker_username = f"{clean_user}__s.{session_tag}"
+    # Thay thế {session} nếu bạn đặt sẵn trong PROXY_URL của file .env
+    final_url = PROXY_URL.replace("{session}", session_tag)
+    parsed = urlparse(final_url)
+
     return {
         "server": f"{parsed.scheme}://{parsed.hostname}:{parsed.port}",
-        "username": worker_username,
+        "username": parsed.username,
         "password": parsed.password,
     }
 
